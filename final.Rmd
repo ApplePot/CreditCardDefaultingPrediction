@@ -1,0 +1,1381 @@
+---
+title: "Final Report"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+# Data Introduction
+
+Credit default is a situation where a card holder is unable to pay the minimum amount of money/credit owed, usually at the end of the month. This poses a risk for banks to experience profitability loss and can also create economic ripple effects.
+
+On the other hand, this might be linked to other societal issues like inflation or stagnant wages, where consumer spending behavior is subjected to change.
+
+The goal of this report is to isolate and quantitatively determine the potential factors that contribute to card holder's defaulting behavior. Specifically, a selected few classification machine learning models (Logistic Regression, soft margin SVM with linear kernel) will be used to serve such purpose, with an emphasis on the interpretation of trained parameters and the comparison between different models.
+```{r, message=FALSE, warning=FALSE}
+# import necessary libraries
+library(readxl) # For reading .xls data source file
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(reshape2)
+library(caret)  # For confusionMatrix function
+library(glmnet) # For GLM models
+library(e1071)  # Provides functions for SVM modeling
+library(kernlab)  # Required for caret's SVM functionality
+library(class)  # For k-NN
+library(pROC) # For AUROC curve
+```
+
+```{r, message=FALSE, warning=FALSE}
+
+DATA_FILE_PATH = "default of credit card clients.xls"
+
+data <- read_excel(DATA_FILE_PATH, skip=1) #skip 1 row to read the feature names
+
+data <- data.frame(data)
+
+# Rename the column
+colnames(data)[colnames(data) == "default.payment.next.month"] <- "default"
+# rename PAY_0 to PAY_1
+data <- data %>%
+  rename("PAY_1" = "PAY_0")
+
+# print the first 5 rows
+head(data, 5)
+```
+
+```{r, message=FALSE, warning=FALSE}
+# Find the values in each feature
+create_summary_table <- function(data) {
+  summary_table <- data.frame(
+    Datatype = sapply(data, class),                    # Data types for each column
+    `Range of values` = sapply(data, function(col) {   # Custom logic for range/values
+      if (is.numeric(col)) {
+        unique_vals <- unique(col)
+        if (length(unique_vals) == 2) {
+          paste0(unique_vals[1], " or ", unique_vals[2]) # Use "or" for exactly two values
+        } else {
+          paste0(min(col, na.rm = TRUE), " to ", max(col, na.rm = TRUE)) # Numeric range
+        }
+      } else if (is.factor(col) || is.character(col)) {
+        unique_vals <- unique(col)
+        if (length(unique_vals) > 3) {
+          paste0(unique_vals[1], ", ", unique_vals[2], ", ..., ", unique_vals[length(unique_vals)])
+        } else {
+          paste(unique_vals, collapse = ", ") # If fewer than 3 unique values
+        }
+      } else {
+        "Not applicable"
+      }
+    })
+  )
+  row.names(summary_table) <- colnames(data)
+  
+  return(summary_table)
+}
+
+```
+
+```{r, message=FALSE, warning=FALSE}
+# One hot encode gender using "MALE" and "FEMALE" dummy variable
+data$MALE <- ifelse(data$SEX == 1, 1, 0)  
+data$FEMALE <- ifelse(data$SEX == 2, 1, 0)  
+
+# drop "SEX" column
+data <- data[setdiff(names(data), "SEX")]
+
+summary_table <- create_summary_table(data)
+
+print(summary_table)
+```
+
+Regarding the PAY_AMT and BILL_AMT, these two factors represent the payment received for the month and the bill amount issued for the month, respectively. It is postulated that merely using the payment received and bill issued in factor analysis may not contribute much to quality of data. This is because that payment received or bill amount issued might not bring a comprehensive view on the person's financial status. The amount of repayment received may only be useful when combined with the information of bill amount issued. As an example, a person repaying \$100 NT for a bill of \$100 NT might imply that the person have the ability to spend responsibly (and perhaps less likely to default). At the same time, if a person repays \$100 NT for a bill of \$500 NT can imply the opposite. Therefore, it is proposed that a new feature **"PAY_RATIO"** be introduced as a new feature. By dividing the repayment amount by the amount owed, a repayment ratio can be obtained. A ratio **greater than or equal to 1** implies that the person at least fully repaid the debt while **less than 1** means that the person fails to fully repay the amount owed.
+
+```{r, message=FALSE, warning=FALSE}
+for (i in 1:6) {
+  # Dynamically generate PAY_RATIO column names
+  column_name <- paste0("PAY_RATIO", i)
+  
+  # Retrieve PAY_AMT and BILL_AMT for the current iteration
+  pay_amt <- data[[paste0("PAY_AMT", i)]]
+  bill_amt <- data[[paste0("BILL_AMT", i)]]
+  
+  # Calculate PAY_RATIO
+  data[[column_name]] <- pay_amt / bill_amt
+  
+  # Handle special cases using vectorized ifelse
+  data[[column_name]] <- ifelse(
+    bill_amt <= 0, 
+    1, # When BILL_AMT <= 0
+    ifelse(
+      pay_amt == 0, 
+      0, # When PAY_AMT == 0
+      data[[column_name]] # Otherwise, keep the calculated value
+    )
+  )
+}
+```
+
+```{r}
+# Pie chart for target class distribution
+default_count <- sum(data$default == 1)
+non_default_count <- sum(data$default == 0)
+
+# Calculate percentages
+total_count <- dim(data)[1]
+default_percentage <- (default_count / total_count) * 100
+non_default_percentage <- (non_default_count / total_count) * 100
+
+# Create labels for the pie chart
+labels <- c(paste("Default:", default_count, "(", round(default_percentage, 2), "%)"),
+            paste("Non-default:", non_default_count, "(", round(non_default_percentage, 2), "%)"))
+
+# Create the pie chart
+counts <- c(default_count, non_default_count)
+pie(counts, labels = labels, col = c("firebrick", "lightgreen"), main = "Label Distribution before precossing")
+
+```
+
+It is observed that there is a significant class imbalance in the data. Although there are 30,000 samples in our data, only `r round(default_percentage, 2)` percent of which belongs to the defaulting class (encoded as class 1). This might become a problem in next parts of the data analysis, especially for model fitting and performance evaluation. Model coefficients and statistics might be biased towards the majority class (non-defaulting class).
+
+```{r, message=FALSE, warning=FALSE}
+# List of PAY columns to filter
+pay_columns <- paste0("PAY_", c(1, 2, 3, 4, 5, 6))
+
+# Filter rows where none of the PAY columns have a value of -2
+filtered_data <- data %>%
+  filter(if_all(all_of(pay_columns), ~ . != -2 & . != 0)) %>%
+  filter(EDUCATION %in% c(1, 2, 3, 4)) %>%
+  filter(MARRIAGE %in% c(1, 2, 3)) %>%
+  mutate(across(all_of(pay_columns), ~ replace(., . == -1, 0)))
+
+data <- filtered_data
+
+summary_table <- create_summary_table(data)
+
+print(summary_table)
+```
+
+A problem with the data set is that some variables contain values that are undefined in the original source. For example, there exists rows where values of the feature "PAY_1" is -2 while the UCI repository explicitly specified that the minimum possible value is -1 (which corresponds to duly repayment). This creates the issue where the rows might contain errors or misinformation that could corrupt the quality and the interpretability of the data. Therefore, such rows are removed from the data. And, the processed dataset shrinks from 30000 observations to `r dim(data)[1]`.
+
+
+```{r}
+default_count <- sum(data$default == 1)
+non_default_count <- sum(data$default == 0)
+
+# Calculate percentages
+total_count <- dim(data)[1]
+default_percentage <- (default_count / total_count) * 100
+non_default_percentage <- (non_default_count / total_count) * 100
+
+# Create labels for the pie chart
+labels <- c(paste("Default:", default_count, "(", round(default_percentage, 2), "%)"),
+            paste("Non-default:", non_default_count, "(", round(non_default_percentage, 2), "%)"))
+
+# Create the pie chart
+counts <- c(default_count, non_default_count)
+pie(counts, labels = labels, col = c("firebrick", "lightgreen"), main = "Label Distribution after precossing")
+
+```
+
+In addition to improving the data quality, the class imbalance has been reduced by removing rows that contain unidentified feature values.
+
+## One hot encode MARRIAGE and EDUCATION for model fitting
+
+```{r}
+data$MARRIAGE_1 <- as.numeric(data$MARRIAGE == 1)
+data$MARRIAGE_2 <- as.numeric(data$MARRIAGE == 2)
+data$MARRIAGE_3 <- as.numeric(data$MARRIAGE == 3)
+
+data$EDUCATION_1 <- as.numeric(data$EDUCATION == 1)
+data$EDUCATION_2 <- as.numeric(data$EDUCATION == 2)
+data$EDUCATION_3 <- as.numeric(data$EDUCATION == 3)
+data$EDUCATION_4 <- as.numeric(data$EDUCATION == 4)
+
+data <- data[, c(setdiff(names(data), "default"), "default")]
+
+FEATURE_COL <- setdiff(colnames(data), c("ID", "EDUCATION", "MARRIAGE", "default"))
+TARGET_COL <- "default"
+
+# View the updated data frame
+print(create_summary_table(data[FEATURE_COL]))
+```
+
+Since "MARRIAGE" and "EDUCATION" features are categorical features, they are one-hot encoded using dummy variables. And, the finalized data contains `r nrow(data)` rows and `r length(FEATURE_COL)` features, with `r default_count` of the rows belonging to the defaulting class. The number of non-defaulting class entries outweighs that of defaulting class `r round(non_default_count/default_count, 1)` to 1, meaning that there only exists 1 default class data point for about every 2 non-default class data point.
+
+# Exploratory Data Analysis
+
+### Feature Correlation
+
+```{r, message=FALSE, warning=FALSE}
+
+# Exclude ID
+filtered_data <- data[, c(FEATURE_COL, TARGET_COL)]
+
+# Calculate correlations
+correlation_matrix <- cor(filtered_data)
+
+# Melt the correlation matrix into long format
+melted_correlations <- melt(correlation_matrix)
+
+ggplot(data = melted_correlations, aes(x = Var1, y = Var2, fill = value)) +
+  geom_tile() +
+  scale_fill_gradient2(
+    low = "blue", mid = "white", high = "red", midpoint = 0,
+    limits = c(-1, 1), breaks = seq(-1, 1, by = 0.5)
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size=7),
+    axis.text.y = element_text(size = 8)
+    ) +
+  labs(title = "Correlation Heatmap", x = "Features", y = "Features", fill = "Correlation")
+
+```
+
+Using a correlation table, we can estimate the relationship between the default indicator and other features, with the assumption that it is linear. Features that has a more red hue has a positive relationship while those with a blue hue has a negative relationship. And those with a lower color saturation implies a lower correlation, an inherent randomness to predicting defaulting. Or that their relationship is non-linear. 
+
+One important point is that since the default indicator encodes defaulting as 1, a positive feature-target relationship implies that larger values of the feature is more strongly associated with the defaulting class. Hence, from the heatmap alone, it is possible to gain insight into which features negatively or positively impacts the risk of defaulting. 
+
+Using the heat map, higher credit limit (LIMIT_BAL) and monthly repayment amount (PAY_AMT) decreases defaulting risk while higher payment delay (PAY), monthly bill amount (BILL_AMT) and the male gender (MALE) increases risk of defaulting (PAY). In the next section, the relationship between features and feature indicator will be investigated.
+
+```{r, message=FALSE, warning=FALSE}
+# Compute correlations between target variable and other features
+correlations <- cor(filtered_data[, -ncol(filtered_data)], data$default, use = "complete.obs")
+
+# Create a data frame of feature names and their correlations
+correlation_df <- data.frame(Feature = rownames(correlations), Correlation = correlations)
+
+list_num <- 5
+
+# Sort by correlation to find top 5 positive and top 5 negative correlations
+top_positive <- correlation_df[order(-correlation_df$Correlation), ][1:list_num, ]
+top_negative <- correlation_df[order(correlation_df$Correlation), ][1:list_num, ]
+
+#Top 5 positively correlated features
+print(top_positive)
+
+#Top 5 negatively correlated features
+print(top_negative)
+```
+
+### LIMIT_BAL versus default
+
+```{r, message=FALSE, warning=FALSE}
+ggplot(data, aes(x = LIMIT_BAL, fill = as.factor(default))) +
+  geom_density(alpha = 0.5) +  # Use density plot with transparency
+  scale_fill_manual(values = c("green", "red"), labels = c("Class 0", "Class 1")) +
+  theme_minimal() +
+  geom_vline(xintercept=130000, linetype="dashed") +
+  annotate("text", x = 250000, y=7e-6, label = "LIMIT_BAL = 130,000", color = "blue") +
+  labs(
+    title = "Distributions of LIMIT_BAL for Classes 0 and 1",
+    x = "LIMIT_BAL",
+    y = "Density",
+    fill = "Class"
+  )
+```
+
+```{r, message=FALSE, warning=FALSE}
+# Create predictions based on the threshold
+data$predicted_class <- ifelse(data$LIMIT_BAL <= 130000, 1, 0)
+
+# Generate the confusion matrix
+conf_matrix <- table(data$default, data$predicted_class)
+
+# Print the confusion matrix
+print(conf_matrix)
+
+```
+
+Suppose we classify default based on on "LIMIT_BAL" alone, at threshold value NT$130,000, it is possible to recall more than half of the defaulting samples, with about `r round(conf_matrix[2,2]/conf_matrix[2, 1], 3)` percent precision. Therefore, it seems that LIMIT_BAL would be a strong predictor of defaulting. And that it contains much information regarding the separation of the 2 classes.
+
+```{r,message=FALSE, warning=FALSE}
+# Create the box-and-whisker plot
+ggplot(data, aes(x = as.factor(default), y = LIMIT_BAL, fill = as.factor(default))) +
+  geom_boxplot(alpha = 0.7, outlier.color = "black", outlier.shape = 16) +
+  scale_fill_manual(values = c("lightgreen", "firebrick"), labels = c("Class 0", "Class 1")) +
+  theme_minimal() +
+  labs(
+    title = "Box-and-Whisker Plot of LIMIT_BAL for Class 0 and Class 1",
+    x = "Class",
+    y = "LIMIT_BAL",
+    fill = "Class"
+  )
+```
+
+```{r}
+# basic statistics for class 0
+summary(data$LIMIT_BAL[data$default == 0])
+
+# basic statistics for class 1
+summary(data$LIMIT_BAL[data$default == 1])
+
+# Calculate variances for each class
+variance_class_0 <- var(data$LIMIT_BAL[data$default == 0])
+variance_class_1 <- var(data$LIMIT_BAL[data$default == 1])
+
+variance_percent_diff <- formatC(((variance_class_0/variance_class_1)-1)*100, digits = 2)
+
+# Scale down the variances for data labels
+formatted_variance_class_0 <- formatC(variance_class_0 / 1e10, format = "f", digits = 2)
+formatted_variance_class_1 <- formatC(variance_class_1 / 1e10, format = "f", digits = 2)
+
+# Create a data frame for plotting
+variance_data <- data.frame(
+  Class = c("Class 0 (No Default)", "Class 1 (Default)"),
+  Variance = c(variance_class_0, variance_class_1),
+  Formatted = c(as.numeric(formatted_variance_class_0), as.numeric(formatted_variance_class_1))
+)
+
+# Create the bar chart
+ggplot(variance_data, aes(x = Class, y = Formatted, fill = Class)) +
+  geom_bar(stat = "identity", color = "black") +                              
+  geom_text(aes(label = Formatted), vjust = -0.5) +                           
+  scale_fill_manual(values = c("lightgreen", "firebrick")) +                        
+  scale_y_continuous(
+    limits = c(0.0, 2.0),                                                     
+    breaks = seq(0.0, 2.0, by = 0.5)                                      
+  ) +
+  theme_minimal() +
+  labs(
+    title = "Comparison of Variances in LIMIT_BAL by Default Status",
+    x = "Default Status",
+    y = "Variance (1e+10)"
+  ) +
+  theme(legend.position = "none")
+
+```
+
+From the previous correlation heat map, it is observed that the default indicator and LIMIT_BAL has a negative correlation. This implies that default and LIMIT_BAL has a negative relationship. And people who default (class 1 data) tends to have a lower credit balance. Indeed, the density plot and the basic statistics support this claim. There is a noticablly higher probability density at the lower end of the limit spectrum for class 1 (people who default). The probability of people defaulting is strictly higher than not when the balance limit is lower than some threshold. And that threshold point is about \$130,000 NT. Moreover, the log variance for class 1 is about `r round(log(variance_class_1), 3)` while that for class 0 is `r round(log(variance_class_0), 3)`, `r round(100*(log(variance_class_0)-log(variance_class_1))/log(variance_class_1), 3)` percent more than the class 1 counterpart. Thus, inspecting the LIMIT_BAL feature alone might provide insight into people's decision of defaulting.
+
+### PAY_RATIO versus defaulting
+
+```{r, message=FALSE, warning=FALSE}
+# plot mean and error for each class for each PAY_RATIO1 to 6
+
+summary_data <- data %>%
+  pivot_longer(
+    cols = starts_with("PAY_RATIO"),  # Reshape PAY_RATIO1 to PAY_RATIO6 into long format
+    names_to = "PAY_RATIO",
+    values_to = "Value"
+  ) %>%
+  group_by(PAY_RATIO, default) %>%  # Group by PAY_RATIO column and default class
+  summarise(
+    Mean = mean(Value, na.rm = TRUE),
+    SE = sd(Value, na.rm = TRUE) / sqrt(n())  # Standard error
+  )
+
+# Plot mean point plot with error bars
+ggplot(summary_data, aes(x = PAY_RATIO, y = Mean, color = as.factor(default))) +
+  geom_point(position = position_dodge(0.5), size = 3) +  # Mean points
+  geom_errorbar(aes(ymin = Mean - SE, ymax = Mean + SE), 
+                position = position_dodge(0.5), width = 0.2) +  # Error bars
+  labs(
+    title = "Mean Point Plot with Error Bars for PAY_RATIO1 to PAY_RATIO6",
+    x = "PAY_RATIO",
+    y = "Mean Value",
+    color = "Default Class"
+  ) +
+  theme_minimal() +
+  scale_color_manual(values = c("lightgreen", "firebrick")) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)  # Angle x-axis labels at 45 degrees
+  )
+
+```
+
+```{r, message=FALSE, warning=FALSE}
+# Reshape the data into long format for easier handling
+long_data <- data %>%
+  pivot_longer(
+    cols = starts_with("PAY_RATIO"), # Select PAY_RATIO1 to PAY_RATIO6
+    names_to = "PAY_RATIO",
+    values_to = "Value"
+  )
+
+# Calculate the mean for each PAY_RATIO and default class
+mean_data <- long_data %>%
+  group_by(PAY_RATIO, default) %>%
+  summarise(Mean = mean(Value, na.rm = TRUE), .groups = "drop")
+
+# Filter outliers based on 1.5 * IQR rule, and plot only 30 percent of the data
+filtered_data <- long_data %>%
+  group_by(PAY_RATIO) %>%
+  mutate(
+    Q1 = quantile(Value, 0.25, na.rm = TRUE),
+    Q3 = quantile(Value, 0.75, na.rm = TRUE),
+    IQR = Q3 - Q1,
+    LowerBound = Q1 - 1.5 * IQR,
+    UpperBound = Q3 + 1.5 * IQR
+  ) %>%
+  filter(Value >= LowerBound & Value <= UpperBound) %>%
+  ungroup()  # Remove grouping for plotting
+
+filtered_data <- filtered_data %>%
+  slice_sample(prop=0.1)
+
+# Scatter plot with vertical lines and mean values
+ggplot(filtered_data, aes(x = Value, y = as.factor(default), color = as.factor(default))) +
+  geom_jitter(width = 0.2, height = 0.1, alpha = 0.6) +  # Jitter points for better visualization
+  facet_wrap(~ PAY_RATIO, scales = "fixed") +  # Separate scatter plots for each PAY_RATIO
+  geom_vline(data = mean_data, aes(xintercept = Mean, linetype = as.factor(default)), color = "black") +  # Vertical line for mean
+  geom_text(
+    data = mean_data, 
+    aes(x = Mean, y = 1.5, label = round(Mean, 2)),  # Add mean value text
+    color = "black", vjust = -1, hjust = 0, size = 3.5  # Positioning of text
+  ) +
+  labs(
+    title = "Scatter Plot of PAY_RATIO vs Default Class with Mean Lines and Labels",
+    x = "PAY_RATIO Value",
+    y = "Default Class (0 or 1)",
+    color = "Default Class",
+    linetype = "Default Class Mean"  # Label for legend
+  ) +
+  scale_color_manual(values = c("lightgreen", "firebrick")) +  # Customize colors for default classes
+  scale_linetype_manual(values = c("solid", "dashed")) +  # Different line styles for default classes
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),  # Rotate x-axis labels
+    legend.position = "top"
+  )
+```
+
+As postulated from the previous section, repayment ratios (PAY_RATIO) seem to be a feature that can differentiate classes effectively. 
+The means and variances of each repayment ratio, grouped by month and classes, are plotted. In can be observed that the means of class 1 are consistently lower than that of class 0, even after accounting for the greater variance and smaller sample size of the positive class. The repayment ratio of defaulting clients is, on average, at most half of that of non-defaulting clients. In some extreme cases, like in PAY_RATIO1, the average defaulting client repays about `r round(mean_data[mean_data$PAY_RATIO == "PAY_RATIO1" & mean_data$default == 1, "Mean"], 3)` of the credits while a non-default client typically repays `r round(mean_data[mean_data$PAY_RATIO == "PAY_RATIO1" & mean_data$default == 0, "Mean"], 3)`.
+
+Hence, repayment ratios could be another strong predictor of defaulting.
+
+### PAY versus default
+
+```{r, message=FALSE, warning=FALSE}
+# Reshape data into long format
+long_data <- data %>%
+  pivot_longer(
+    cols = all_of(pay_columns),
+    names_to = "PAY",
+    values_to = "Value"
+  )
+
+# Group and count occurrences
+grouped_data <- long_data %>%
+  group_by(PAY, Value, default) %>%
+  summarise(Count = n(), .groups = "drop")
+
+# Plot grouped bar chart
+ggplot(grouped_data, aes(x = Value, y = Count, fill = as.factor(default))) +
+  geom_bar(stat = "identity", position = position_dodge(width = 1)) +
+  facet_wrap(~ PAY, scales = "free") +
+  labs(
+    title = "Bar Chart for PAY_i Grouped by Default Class",
+    x = "PAY Value",
+    y = "Count",
+    fill = "Default Class"
+  ) +
+  scale_x_continuous(
+    breaks = seq(-1, 8, by = 1)
+  ) +
+  scale_fill_manual(values = c("0" = "lightgreen", "1" = "firebrick")) +
+  theme_minimal()
+
+```
+
+The repayment delays for each month is plotted. The repayment delay of the previous month is PAY_1, and that for 6 months prior is PAY_6.
+
+The empirical distribution shows that there is a strong probability mass at support value 0 (corresponding to no delayed payment) for default class 0. There seems an overwhelmingly large probability that non-defaulting clients will not delay repayment of credits. The number of defaulting clients who repays credit without delay is less than 500 while that for non-defaulting clients is over 2000. And it is consistent over every month in the past 6 month. This roughly translates to the odds of defaulting versus non-defaulting to be about at most a quarter; it is for times as likely for a client to NOT default than to default if repayment is without delay.
+
+### BILL_AMT versus default
+
+```{r, message=FALSE, warning=FALSE}
+
+# Reshape the data for easier plotting
+data_melted <- melt(data, id.vars = "default", measure.vars = c("BILL_AMT1", "BILL_AMT2", "BILL_AMT3", "BILL_AMT4", "BILL_AMT5", "BILL_AMT6"))
+
+# Plot eCDF grouped by 'default'
+ggplot(data_melted, aes(x = value, color = as.factor(default), group = default)) +
+  stat_ecdf(size = 1) +
+  facet_grid(variable ~ ., scales = "free_x") + # Stack the plots for each BILL_AMT variable
+  labs(title = "Empirical Cumulative Distribution Function (eCDF) for BILL_AMT",
+       x = "Bill Amount",
+       y = "Cumulative Probability",
+       color = "Default") +
+  theme_minimal() +
+  theme(
+    strip.text.y = element_text(angle = 45),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+# Reshape BILL_AMT columns into long format
+summary_data <- data %>%
+  pivot_longer(
+    cols = starts_with("BILL_AMT"),  # Reshape BILL_AMT1 to BILL_AMT6 into long format
+    names_to = "BILL_AMT",
+    values_to = "Value"
+  ) %>%
+  group_by(BILL_AMT, default) %>%  # Group by BILL_AMT column and default class
+  summarise(
+    Mean = mean(Value, na.rm = TRUE),
+    SE = sd(Value, na.rm = TRUE) / sqrt(n())  # Standard error
+  )
+
+# Plot mean point plot with error bars and data labels on dots
+ggplot(summary_data, aes(x = BILL_AMT, y = Mean, color = as.factor(default))) +
+  geom_point(position = position_dodge(0.5), size = 3) +  # Mean points
+  geom_errorbar(aes(ymin = Mean - SE, ymax = Mean + SE), 
+                position = position_dodge(0.5), width = 0.2) +  # Error bars
+  geom_text(aes(label = round(Mean, 2)), vjust = -2, size = 3, show.legend = FALSE, position = position_dodge(0.5)) +  # Add labels without affecting the legend
+  labs(
+    title = "Mean Point Plot with Error Bars for BILL_AMT1 to BILL_AMT6",
+    x = "BILL_AMT",
+    y = "Mean Value",
+    color = "Default Class"
+  ) +
+  theme_minimal() +
+  scale_color_manual(values = c("lightgreen", "firebrick")) +  # Custom colors for classes
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)  # Angle x-axis labels at 45 degrees
+  )
+
+```
+
+BILL_AMT1 corresponds to the bill issued at September 2005, and BILL_AMT6 is the bill amount issued at April 2005. Therefore, the bill amount issued can be considered as temporal features. From the plot, it can be clearly seen that defaulting class samples have a much higher mean bill amount compared to the other class. Although the standard errors for class 1 is also higher (implying a wider spread of values), it seems not be able to offset the larger difference in bill amount mean between the two classes.
+
+```{r}
+class_0 <- subset(data, default == 0)
+negative_counts_class_0 <- sapply(c("BILL_AMT1", "BILL_AMT2", "BILL_AMT3", 
+                                    "BILL_AMT4", "BILL_AMT5", "BILL_AMT6"), 
+                                  function(column) sum(class_0[[column]] < 0))
+
+# Count negative values for class 1
+class_1 <- subset(data, default == 1)
+negative_counts_class_1 <- sapply(c("BILL_AMT1", "BILL_AMT2", "BILL_AMT3", 
+                                    "BILL_AMT4", "BILL_AMT5", "BILL_AMT6"), 
+                                  function(column) sum(class_1[[column]] < 0))
+
+# Combine results into a data frame for plotting
+df <- data.frame(
+  Feature = rep(c("BILL_AMT1", "BILL_AMT2", "BILL_AMT3", 
+                  "BILL_AMT4", "BILL_AMT5", "BILL_AMT6"), 2),
+  Class = rep(c("Class 0", "Class 1"), each = 6),
+  Count = c(negative_counts_class_0, negative_counts_class_1)
+)
+
+# Total number of rows in each class
+total_class_0 <- nrow(subset(data, default == 0))
+total_class_1 <- nrow(subset(data, default == 1))
+
+# Calculate the proportion of negative values for each BILL_AMT column in class 0
+proportion_negative_class_0 <- sapply(c("BILL_AMT1", "BILL_AMT2", "BILL_AMT3", 
+                                        "BILL_AMT4", "BILL_AMT5", "BILL_AMT6"),
+                                      function(column) sum(class_0[[column]] < 0) / total_class_0)
+
+# Calculate the proportion of negative values for each BILL_AMT column in class 1
+proportion_negative_class_1 <- sapply(c("BILL_AMT1", "BILL_AMT2", "BILL_AMT3", 
+                                        "BILL_AMT4", "BILL_AMT5", "BILL_AMT6"),
+                                      function(column) sum(class_1[[column]] < 0) / total_class_1)
+
+# Combine the proportions into a data frame for plotting
+df_proportion <- data.frame(
+  Feature = rep(c("BILL_AMT1", "BILL_AMT2", "BILL_AMT3", "BILL_AMT4", "BILL_AMT5", "BILL_AMT6"), 2),
+  Class = rep(c("Class 0", "Class 1"), each = 6),
+  Proportion = c(proportion_negative_class_0, proportion_negative_class_1)
+)
+
+# Plot the bar graph with proportions
+ggplot(df_proportion, aes(x = Feature, y = Proportion, fill = Class)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  scale_fill_manual(values = c("Class 0" = "lightgreen", "Class 1" = "firebrick")) +
+  labs(title = "Proportion of Negative Values for BILL_AMT1 to BILL_AMT6",
+       x = "Feature",
+       y = "Proportion of Negative Values") +
+  theme_minimal()
+
+```
+
+It is observed that the mean of the BILL_AMT for class 0 is much smaller than that for class 1. It is postulated that the reason be that there is a much larger proportion of negative BILL_AMT for class 0 than in class 1. Indeed, the proportion of negative values in class 0 is noticeably larger than that in class 1. It follows people who do NOT default, on average, has a lower BILL_AMT. And in some cases, it can even be negative (indicating that said person has either overpaid or has received credit from the issuing institution).
+
+### Gender versus default
+
+```{r, message=FALSE, warning=FALSE}
+
+# Calculate total counts of MALE and FEMALE for the entire dataset
+total_male <- sum(data$MALE)
+total_female <- sum(data$FEMALE)
+
+# Calculate probabilities for default class 0 (non-default)
+prob_male_class_0 <- sum(data$MALE[data$default == 0]) / total_male
+prob_female_class_0 <- sum(data$FEMALE[data$default == 0]) / total_female
+
+# Calculate probabilities for default class 1 (default)
+prob_male_class_1 <- sum(data$MALE[data$default == 1]) / total_male
+prob_female_class_1 <- sum(data$FEMALE[data$default == 1]) / total_female
+
+# Combine results into a data frame for plotting
+df_default_prob <- data.frame(
+  Gender = rep(c("MALE", "FEMALE"), 2),
+  DefaultStatus = rep(c("Non-Default (Class 0)", "Default (Class 1)"), each = 2),
+  Probability = c(prob_male_class_0, prob_female_class_0, prob_male_class_1, prob_female_class_1)
+)
+
+# Plot bar graph of probabilities
+ggplot(df_default_prob, aes(x = Gender, y = Probability, fill = DefaultStatus)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  scale_fill_manual(values = c("Non-Default (Class 0)" = "lightgreen", "Default (Class 1)" = "firebrick")) +
+  labs(title = "Probability of Default Based on Gender",
+       x = "Gender",
+       y = "Probability") +
+  theme_minimal()
+
+```
+
+From the above plot, it can be observed that non-defaulting clients represents at least 60 percent of the samples for either gender. Given the gender of a client, the conditional probability that the client will default seems similar. Thus, the gender features may not yield useful insight into defaulting clients.
+
+### MARRIAGE versus default
+
+```{r, message=FALSE, warning=FALSE}
+# Calculate total counts for each MARRIAGE category
+total_marriage <- data %>%
+  group_by(MARRIAGE) %>%
+  summarise(Total = n(), .groups = "drop")
+
+# Calculate the number of defaults (default == 1) for each MARRIAGE category
+defaults_marriage <- data %>%
+  filter(default == 1) %>%
+  group_by(MARRIAGE) %>%
+  summarise(Defaults = n(), .groups = "drop")
+
+# Merge the total and defaults data to calculate conditional probabilities
+conditional_prob <- merge(defaults_marriage, total_marriage, by = "MARRIAGE")
+conditional_prob$Probability_Default <- conditional_prob$Defaults / conditional_prob$Total
+conditional_prob$Probability_NonDefault <- 1 - conditional_prob$Probability_Default
+
+# Prepare data for plotting
+plot_data <- conditional_prob %>%
+  pivot_longer(cols = c("Probability_Default", "Probability_NonDefault"),
+               names_to = "Category", values_to = "Probability")
+
+plot_data$Category <- factor(plot_data$Category,
+                             levels = c("Probability_Default", "Probability_NonDefault"),
+                             labels = c("Default", "Non-Default"))
+
+# Plot the probabilities and their complementary values
+ggplot(plot_data, aes(x = as.factor(MARRIAGE), y = Probability, fill = Category)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  scale_fill_manual(values = c("Default" = "firebrick", "Non-Default" = "lightgreen")) +
+  labs(title = "Probabilities of default by Marriage class",
+       x = "Marriage Category",
+       y = "Probability",
+       fill = "Status") +
+  theme_minimal()
+
+```
+The odds of defaulting is significantly higher if marital status is level 3 (neither married or single, so perhaps divorced). For both married or single, the probabilities of defaulting are both about 0.35. This translates to the odds of defaulting to about 0.54, only half of that for level 3.
+
+
+### EDUCATION versus default
+
+```{r, message=FALSE, warning=FALSE}
+
+# Calculate total counts for each EDUCATION category
+total_education <- data %>%
+  group_by(EDUCATION) %>%
+  summarise(Total = n(), .groups = "drop")
+
+# Calculate the number of defaults (default == 1) for each EDUCATION category
+defaults_education <- data %>%
+  filter(default == 1) %>%
+  group_by(EDUCATION) %>%
+  summarise(Defaults = n(), .groups = "drop")
+
+# Merge the total and defaults data to calculate conditional probabilities
+conditional_prob_education <- merge(total_education, defaults_education, by = "EDUCATION", all.x = TRUE)
+conditional_prob_education$Defaults[is.na(conditional_prob_education$Defaults)] <- 0 # Replace NA with 0
+conditional_prob_education$Probability_Default <- conditional_prob_education$Defaults / conditional_prob_education$Total
+conditional_prob_education$Probability_NonDefault <- 1 - conditional_prob_education$Probability_Default
+
+# Prepare data for plotting
+plot_data_education <- conditional_prob_education %>%
+  pivot_longer(cols = c("Probability_Default", "Probability_NonDefault"),
+               names_to = "Category", values_to = "Probability")
+
+plot_data_education$Category <- factor(plot_data_education$Category,
+                                       levels = c("Probability_Default", "Probability_NonDefault"),
+                                       labels = c("Default", "Non-Default"))
+
+# Plot the probabilities and show them on top of each bar
+ggplot(plot_data_education, aes(x = as.factor(EDUCATION), y = Probability, fill = Category)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  geom_text(aes(label = round(Probability, 2)), 
+            position = position_dodge(width = 0.9), 
+            vjust = -0.5, 
+            size = 4) +
+  scale_fill_manual(values = c("Default" = "firebrick", "Non-Default" = "lightgreen")) +
+  labs(title = "Probabilities of Default by Education Category",
+       x = "Education Category",
+       y = "Probability",
+       fill = "Status") +
+  theme_minimal()
+
+```
+Out of over 4000 samples, only `r sum(data$EDUCATION_4[data$EDUCATION_4 == 1])` belongs in EDUCATION category 4 (others), and none defaulted.
+
+As no samples which has education level 4 defaulted, EDUCATION_4 might be a strong negative predictor of defaulting. If the testing sample has education level 4, models might classify such sample as non-defaulting without any regards to other features.
+
+# Analysis
+
+### Training and test data preparation
+
+```{r}
+TRAIN_TEST_SPLIT_RATIO <- 0.8
+
+# Create a train-test split (80% train, 20% test)
+train_indices <- sample(seq_len(nrow(data)), size = floor(TRAIN_TEST_SPLIT_RATIO * nrow(data)))
+
+# Extract features and target for both train and test sets
+train_X <- data[train_indices, FEATURE_COL]
+train_X <- as.matrix(train_X)
+train_y <- data[train_indices, TARGET_COL]
+
+test_X <- data[-train_indices, FEATURE_COL] 
+test_X <- as.matrix(test_X)
+test_y <- data[-train_indices, TARGET_COL]
+```
+
+The selected train-test ratio is `r TRAIN_TEST_SPLIT_RATIO`. The training data contains `r nrow(train_X)` rows while the testing data contains `r nrow(test_X)` rows.
+
+Standardization is applied to each feature. It prevents bias towards larger scaled features, which is particularly important in comparing feature effects on the final prediction.
+
+To prevent information leakage between the training and testing data, standardization is performed on each dataset separately.
+
+```{r}
+# standardize the feature columns of train_X and test_X
+train_X <- scale(train_X)
+test_X <- scale(test_X)
+```
+
+Since the data is highly imbalanced, directly utilizing it for model fitting and feature importance interpretation might leads to the issue of over-fitting to the majority class (class 0, non-defaulting class).
+
+Further, as the interest of the project is to investigate the effects of feature on defauling, undersampling the majority class (class 0) might be a suitable strategy to preserving information regarding the minority class.
+
+```{r, message=FALSE, warning=FALSE}
+set.seed(42)
+
+# Split train_X and train_y into majority and minority classes based on labels in train_y
+minority_indices <- which(train_y == 1)  # Indices of minority class
+majority_indices <- which(train_y == 0)  # Indices of majority class
+
+# Determine the number of entries in the minority class
+minority_count <- length(minority_indices)
+
+# Randomly sample rows from the majority class to match the minority class size
+undersampled_majority_indices <- sample(majority_indices, minority_count)
+
+# Combine the undersampled majority indices with the minority indices
+balanced_indices <- c(minority_indices, undersampled_majority_indices)
+
+# Shuffle the rows to mix minority and majority samples
+balanced_indices <- sample(balanced_indices)
+
+# Extract the balanced train_X and train_y
+train_X <- train_X[balanced_indices, ]
+train_y <- train_y[balanced_indices]
+
+```
+
+### L2 regularized Logistic Regression
+
+```{r}
+set.seed(123)
+PROBABILITY_THRESHOLD <- 0.5
+
+# Perform l2 regularized logistic regression
+l2_cv_model <- cv.glmnet(
+  x = train_X,
+  y = train_y,
+  family = "binomial",  # Logistic regression
+  alpha = 0,           # L2 regularization (ridge)
+  nfolds = 10          # Number of cross-validation folds
+)
+
+# Get the best lambda (regularization strength)
+best_lambda <- l2_cv_model$lambda.min
+
+# Fit the final model using the best lambda
+l2_final_model <- glmnet(
+  x = train_X,
+  y = train_y,
+  family = "binomial",
+  alpha = 0,
+  lambda = best_lambda
+)
+
+# define a sigmoid function
+sigmoid <- function(x) {
+  1/(1+exp(-x))
+}
+
+# Predict using the final model
+predicted_probabilities <- predict(l2_final_model, newx = test_X) # Prediction of log-odds
+predicted_probabilities <- as.vector(sigmoid(predicted_probabilities))
+predicted_classes <- ifelse(predicted_probabilities > PROBABILITY_THRESHOLD, 1, 0)
+
+```
+
+```{r, message=FALSE, warning=FALSE}
+# Compute ROC curve
+ridge_roc_curve <- roc(response=test_y, 
+                       predictor=predicted_probabilities,
+                       levels=c(0, 1))
+ridge_auc <- auc(ridge_roc_curve)
+
+# Create a confusion matrix
+confusion_matrix <- table(Predicted = predicted_classes, Actual = test_y)
+
+TP <- confusion_matrix[2, 2]
+FP <- confusion_matrix[1, 2]
+TN <- confusion_matrix[1, 1]
+FN <- confusion_matrix[2, 1]
+f1_1 <- TP/(TP + 0.5*(FP + FN))
+
+# Create a dataframe with the metrics
+metrics_df <- data.frame(
+  Class = c("Class 0", "Class 1"),
+  Accuracy = c(
+    round((TP+TN)/(TP + FP + TN + FN), 3),
+    round((TP+TN)/(TP + FP + TN + FN), 3)
+    ),
+  Precision = c(
+    round(TN/(TN+FN), 3),
+    round(TP/(TP+FP), 3)
+    ),
+  Recall = c(
+    round(TN/(TN+FP), 3),
+    round(TP/(TP+FN), 3)
+    ),
+  F1_Score = c(
+    NA,
+    round(f1_1, 3)
+    )
+)
+
+l2_lr_cm <- confusion_matrix
+l2_lr_perf <- metrics_df
+```
+
+```{r, message=FALSE, warning=FALSE}
+# Extract coefficients from the model
+l2_coefficients <- as.matrix(coef(l2_final_model))
+
+# Convert coefficients matrix to a data frame for easier handling
+l2_coefficients_df <- data.frame(
+  Feature = rownames(l2_coefficients),
+  Coefficient = l2_coefficients[, 1]
+)
+
+# Filter out the intercept term
+l2_coefficients_df <- l2_coefficients_df[l2_coefficients_df$Feature != "(Intercept)", ]
+
+# Add importance as the absolute value of coefficients
+l2_coefficients_df <- l2_coefficients_df %>%
+  mutate(Importance = abs(Coefficient))
+
+# Plot bar chart preserving sign and using color gradient
+ggplot(l2_coefficients_df, aes(x = reorder(Feature, Coefficient), y = Coefficient, fill = Coefficient)) +
+  geom_bar(stat = "identity", show.legend = TRUE) +
+  scale_fill_gradient2(low = "red", mid = "black", high = "blue", midpoint = 0) +
+  labs(
+    title = "L2 regularized feature coefficients",
+    x = "Feature",
+    y = "Coefficient",
+    fill = "Coefficient"
+  ) +
+  theme_minimal() +
+  coord_flip()
+```
+
+If we organize the coefficients by a broader category (i.e. grouping repayment delays, bill amount, gender, repayment ratio, and repayment amount), we can quantify their effects on the probability by taking intra-group means.
+
+```{r}
+# Group features based on their starting characters using regex
+l2_coefficients_df$Group <- ifelse(grepl("^PAY_[0-9]+$", l2_coefficients_df$Feature), "PAY",
+                         ifelse(grepl("^PAY_AMT", l2_coefficients_df$Feature), "PAY_AMT",
+                         ifelse(grepl("^PAY_RATIO", l2_coefficients_df$Feature), "PAY_RATIO",
+                         ifelse(grepl("^BILL_AMT", l2_coefficients_df$Feature), "BILL_AMT",
+                         ifelse(grepl("^EDUCATION_", l2_coefficients_df$Feature), "EDUCATION",
+                         ifelse(grepl("^MARRIAGE_", l2_coefficients_df$Feature), "MARRIAGE", 
+                         ifelse(grepl("^(MALE|FEMALE)$", l2_coefficients_df$Feature), "GENDER",
+                                l2_coefficients_df$Feature)))))))
+
+# Calculate mean and variance for each group
+group_stats <- aggregate(Importance ~ Group, l2_coefficients_df, function(x) c(mean = mean(x), variance = var(x)))
+
+group_stats <- as.data.frame(lapply(group_stats, function(col) {
+  # Replace NA values with 0 in each column
+  ifelse(is.na(col), 0, col)
+}))
+
+colnames(group_stats) <- c("Group", "Mean", "Variance")
+
+# Reorder the Group column by Mean in decreasing order
+group_stats$Group <- reorder(group_stats$Group, -group_stats$Mean)
+
+l2_group_stats <- group_stats
+
+# Create a point plot with error bars
+ggplot(group_stats, aes(x = Group, y = Mean)) +
+  geom_point(size = 3, color = "blue") +                    # Plot the mean points
+  geom_errorbar(aes(ymin = Mean - sqrt(Variance),           # Error bars (± 1 SD)
+                    ymax = Mean + sqrt(Variance)), 
+                width = 0.2, color = "black") +
+  geom_text(aes(label = round(Mean, 3)),                    # Add mean value text
+            vjust = -1, color = "red", size = 3) +          # Position text above points
+  labs(
+    title = "Mean feature importance in L2 Logistic Regression",
+    x = "Feature Group",
+    y = "Mean Importance"
+  ) +
+  theme_minimal()+
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+```
+
+It can be observed that the credit limit has the greatest importance on defaulting while marital status has the least importance. It is also important to note that repayment delay (PAY) and repayment amount (PAY_AMT) both have a high intra-group variance (indicated by the long error bars), meaning that the exact importance of each month's repayment delay and repayment might vary from each other significantly. For example, the coefficient of LIMIT_BAL is about `r round(l2_coefficients_df[l2_coefficients_df$Feature == "LIMIT_BAL", "Coefficient"], 3)` while repayment delay of last and 6th last month is almost `r round(l2_coefficients_df[l2_coefficients_df$Feature == "PAY_6", "Coefficient"], 3)`.
+
+### L1 regularized Logistic Regression
+
+```{r, message=FALSE, warning=FALSE}
+set.seed(123)
+# Perform cross-validation to find the best lambda for L1 regularization
+cv_model <- cv.glmnet(
+  x = train_X,
+  y = train_y,
+  family = "binomial",  # Logistic regression
+  alpha = 1,           # L1 regularization
+  nfolds = 10          # Number of cross-validation folds
+)
+
+# Get the best lambda
+best_lambda <- cv_model$lambda.min
+
+# Fit the final model using the best lambda
+l1_final_model <- glmnet(
+  x = train_X,
+  y = train_y,
+  family = "binomial",
+  alpha = 1,
+  lambda = best_lambda
+)
+```
+
+```{r, message=FALSE, warning=FALSE}
+# Extract coefficients as a sparse matrix from the model
+coefficients <- coef(l1_final_model)
+
+# Convert sparse matrix to a regular data frame
+coefficients_df <- as.data.frame(as.matrix(coefficients))
+
+# Add feature names as a column and name the coefficient column
+coefficients_df <- data.frame(
+  Feature = rownames(coefficients_df),  # Add feature names
+  Coefficient = coefficients[, 1]      # Extract coefficients as a numeric column
+)
+
+coefficients_df <- coefficients_df[coefficients_df$Feature != "(Intercept)", ]
+# Sort coefficients by their values in descending order
+coefficients_df <- coefficients_df[order(-coefficients_df$Coefficient), ]
+
+```
+
+```{r, message=FALSE, warning=FALSE}
+# Add importance as the absolute value of coefficients
+coefficients_df <- coefficients_df %>%
+  mutate(Importance = abs(Coefficient))
+
+# Plot bar chart preserving sign and using color gradient
+ggplot(coefficients_df, aes(x = reorder(Feature, Coefficient), y = Coefficient, fill = Coefficient)) +
+  geom_bar(stat = "identity", show.legend = TRUE) +
+  scale_fill_gradient2(low = "red", mid = "black", high = "blue", midpoint = 0) +
+  labs(
+    title = "L1 regularized feature coefficients",
+    x = "Feature",
+    y = "Coefficient",
+    fill = "Coefficient"
+  ) +
+  theme_minimal() +
+  coord_flip()  # Flip the axes for better readability
+
+```
+
+```{r}
+# Group features based on their starting characters using regex
+coefficients_df$Group <- ifelse(grepl("^PAY_[0-9]+$", coefficients_df$Feature), "PAY",
+                         ifelse(grepl("^PAY_AMT", coefficients_df$Feature), "PAY_AMT",
+                         ifelse(grepl("^PAY_RATIO", coefficients_df$Feature), "PAY_RATIO",
+                         ifelse(grepl("^BILL_AMT", coefficients_df$Feature), "BILL_AMT",
+                         ifelse(grepl("^EDUCATION_", coefficients_df$Feature), "EDUCATION",
+                         ifelse(grepl("^MARRIAGE_", coefficients_df$Feature), "MARRIAGE", 
+                         ifelse(grepl("^(MALE|FEMALE)$", coefficients_df$Feature), "GENDER",
+                                coefficients_df$Feature)))))))
+
+coefficients_df$Importance <- abs(coefficients_df$Coefficient)
+
+# Calculate mean and variance for each group
+group_stats <- aggregate(Importance ~ Group, coefficients_df, function(x) c(mean = mean(x), variance = var(x)))
+
+group_stats <- as.data.frame(lapply(group_stats, function(col) {
+  # Replace NA values with 0 in each column
+  ifelse(is.na(col), 0, col)
+}))
+
+colnames(group_stats) <- c("Group", "Mean", "Variance")
+
+# Reorder the Group column by Mean in decreasing order
+group_stats$Group <- reorder(group_stats$Group, -group_stats$Mean)
+
+l2_group_stats <- group_stats
+
+# Create a point plot with error bars
+ggplot(group_stats, aes(x = Group, y = Mean)) +
+  geom_point(size = 3, color = "blue") +                    # Plot the mean points
+  geom_errorbar(aes(ymin = Mean - sqrt(Variance),           # Error bars (± 1 SD)
+                    ymax = Mean + sqrt(Variance)), 
+                width = 0.2, color = "black") +
+  geom_text(aes(label = round(Mean, 3)),                    # Add mean value text
+            vjust = -1, color = "red", size = 3) +          # Position text above points
+  labs(
+    title = "Mean feature importance for L1 Logistic Regression",
+    x = "Feature Group",
+    y = "Mean Importance"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+```
+
+Using L1 penalty term yielded similar results in term of both model performance as well as feature importance ranks. However, the variances of repayment delay and repayment amounts are much larger, implying that the repayment delay and repayment amount of each month varies significantly. This can be due to the strong correlation between individual months within each group.
+
+In contrast to L2 penalization, the feature selection effect in L1 penalization is much stronger; the coefficients tend to be scaled to 0. And only features that possess great predictive power might have a significant corresponding weight. "Great predictive power" means reducing the loss function (the cross-entropy loss in our classification problem) objective value more significantly than other features.
+
+Therefore, in addition to confirming that repayment delay, repayment amount, and credit limits are strong group factors, the specific months of the above group factors that contribute most to default prediction can be pin-pointed.
+
+Then, PAY_1, the repayment delay of the previous month, seems to contribute to the prediction more than other months. 
+
+Again, repayment delay, repayment amount, and credit limit seems to be the most significant factor in predicting defaulting.
+
+```{r, message=FALSE, warning=FALSE}
+# Predict using the final model
+predicted_probabilities <- predict(l1_final_model, newx = as.matrix(test_X), type = "response")
+predicted_classes <- ifelse(predicted_probabilities > 0.5, 1, 0)
+
+# Compute ROC curve
+lasso_roc_curve <- roc(response=test_y, 
+                       predictor=predicted_probabilities,
+                       levels=c(0, 1))
+lasso_auc<-auc(lasso_roc_curve)
+
+# Create a confusion matrix
+confusion_matrix <- table(Predicted = predicted_classes, Actual = test_y)
+
+# Extract values from the confusion matrix
+TP <- confusion_matrix[2, 2]
+FP <- confusion_matrix[2, 1]
+TN <- confusion_matrix[1, 1]
+FN <- confusion_matrix[1, 2]
+f1_1 <- TP/(TP + 0.5*(FP + FN))
+
+# Create a dataframe with the metrics
+metrics_df <- data.frame(
+  Class = c("Class 0", "Class 1"),
+  Accuracy = c(
+    round((TP+TN)/(TP + FP + TN + FN), 3),
+    round((TP+TN)/(TP + FP + TN + FN), 3)
+    ),
+  Precision = c(
+    round(TN/(TN+FN), 3),
+    round(TP/(TP+FP), 3)
+    ),
+  Recall = c(
+    round(TN/(TN+FP), 3),
+    round(TP/(TP+FN), 3)
+    ),
+  F1_Score = c(
+    NA,
+    round(f1_1, 3)
+    )
+)
+
+l1_lr_cm <- confusion_matrix
+l1_lr_perf <- metrics_df
+
+```
+
+## Support Vector Classifier
+
+### Linear kernel, with soft margin
+
+```{r, warning=FALSE, message=FALSE}
+set.seed(123)
+# User linear kernel, soft margin SVM classifier
+train_data_with_label <- data.frame(train_X, default = train_y)
+
+# default is set as a factor to ensure CLASSIFICATION is done
+train_data_with_label$default <- as.factor(train_data_with_label$default)
+
+set.seed(42)  # For reproducibility
+linear_svm_model <- ksvm(
+  default ~ ., 
+  data = train_data_with_label, 
+  kernel = "vanilladot",  # Linear kernel
+  C = 1,                 # Regularization parameter
+  prob.model = TRUE      # Enable probability outputs
+)
+
+# Extract alphas
+linear_svm_alphas <- linear_svm_model@alpha[[1]]
+
+# Extract support vector labels
+linear_svm_labels <- as.numeric(as.character(train_data_with_label$default[linear_svm_model@SVindex]))
+linear_svm_labels <- ifelse(linear_svm_labels == 0, -1, 1)  # Ensure labels are in -1 and 1 format
+
+# Extract support vectors
+linear_svm_vectors <- linear_svm_model@xmatrix[[1]]
+
+# Compute weight vector w
+linear_svm_w <- colSums(linear_svm_alphas * linear_svm_labels * linear_svm_vectors)
+# Prepare the feature importance data
+feature_importance <- linear_svm_w
+
+# Create a data frame for visualization
+importance_df <- data.frame(
+  Feature = names(linear_svm_w),   # Feature names
+  Importance = feature_importance # Importance values with signs
+)
+
+importance_df <- importance_df[order(abs(importance_df$Importance), decreasing = TRUE), ]
+
+ggplot(importance_df, aes(x = reorder(Feature, Importance), y = Importance, fill = Importance)) +
+  geom_bar(stat = "identity") +                       
+  scale_fill_gradient2(low = "blue", mid = "black", high = "red", midpoint = 0) +
+  coord_flip() +                                         
+  labs(
+    title = "Feature Importance based on linear SVM",
+    x = "Features",
+    y = "Importance"
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+# Group features based on their starting characters using regex
+importance_df$Group <- ifelse(grepl("^PAY_[0-9]+$", importance_df$Feature), "PAY",
+                         ifelse(grepl("^PAY_AMT", importance_df$Feature), "PAY_AMT",
+                         ifelse(grepl("^PAY_RATIO", importance_df$Feature), "PAY_RATIO",
+                         ifelse(grepl("^BILL_AMT", importance_df$Feature), "BILL_AMT",
+                         ifelse(grepl("^EDUCATION_", importance_df$Feature), "EDUCATION",
+                         ifelse(grepl("^MARRIAGE_", importance_df$Feature), "MARRIAGE", 
+                         ifelse(grepl("^(MALE|FEMALE)$", importance_df$Feature), "GENDER",
+                                importance_df$Feature)))))))
+
+# Rename Importance column to coefficient
+colnames(importance_df)[colnames(importance_df) == "Importance"] <- "Coefficients"
+
+importance_df$Importance <- abs(importance_df$Coefficient)
+
+# Calculate mean and variance for each group
+svm_group_stats <- aggregate(Importance ~ Group, importance_df, function(x) c(mean = mean(x), variance = var(x)))
+
+svm_group_stats <- as.data.frame(lapply(svm_group_stats, function(col) {
+  # Replace NA values with 0 in each column
+  ifelse(is.na(col), 0, col)
+}))
+
+colnames(svm_group_stats) <- c("Group", "Mean", "Variance")
+
+# Reorder the Group column by Mean in decreasing order
+svm_group_stats$Group <- reorder(svm_group_stats$Group, -svm_group_stats$Mean)
+
+# Create a point plot with error bars
+ggplot(svm_group_stats, aes(x = Group, y = Mean)) +
+  geom_point(size = 3, color = "blue") +                    # Plot the mean points
+  geom_errorbar(aes(ymin = Mean - sqrt(Variance),           # Error bars (± 1 SD)
+                    ymax = Mean + sqrt(Variance)), 
+                width = 0.2, color = "black") +
+  geom_text(aes(label = round(Mean, 3)),                    # Add mean value text
+            vjust = -1, color = "red", size = 3) +          # Position text above points
+  labs(
+    title = "Mean feature importance for soft margin SVM, linear kernel",
+    x = "Feature Group",
+    y = "Mean Importance"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+```
+
+```{r, message=FALSE, warning=FALSE}
+test_data_with_label <- data.frame(test_X, default = test_y)
+test_data_with_label$default <- as.factor(test_data_with_label$default)
+
+predictions <- predict(linear_svm_model, test_data_with_label, type = "prob")
+positive_probs <- predictions[, "1"]
+
+svm_roc_curve <- roc(
+  test_data_with_label$default,  # True labels (actual values)
+  positive_probs,       # Predicted probabilities or classes
+  levels = c("0", "1"),          # Specify the levels of the factors
+  direction = "<"                # Direction of comparison for ROC
+)
+svm_auc <- auc(svm_roc_curve)
+
+predictions <- ifelse(positive_probs > 0.5, 1, 0)
+predictions <- factor(predictions, levels=c(0, 1))
+# Generate confusion matrix with '1' as the positive class
+confusion_matrix <- confusionMatrix(predictions, test_data_with_label$default, positive = "1")
+
+confusion_matrix <- confusion_matrix$table
+
+# Extract values from the confusion matrix
+TP <- confusion_matrix[2, 2]
+FP <- confusion_matrix[2, 1]
+TN <- confusion_matrix[1, 1]
+FN <- confusion_matrix[1, 2]
+f1_1 <- TP/(TP + 0.5*(FP + FN))
+
+# Create a dataframe with the metrics
+metrics_df <- data.frame(
+  Class = c("Class 0", "Class 1"),
+  Accuracy = c(
+    round((TP+TN)/(TP + FP + TN + FN), 3),
+    round((TP+TN)/(TP + FP + TN + FN), 3)
+    ),
+  Precision = c(
+    round(TN/(TN+FN), 3),
+    round(TP/(TP+FP), 3)
+    ),
+  Recall = c(
+    round(TN/(TN+FP), 3),
+    round(TP/(TP+FN), 3)
+    ),
+  F1_Score = c(
+    NA,
+    round(f1_1, 3)
+    )
+)
+
+linear_svm_cm <- confusion_matrix
+linear_svm_perf <- metrics_df
+
+```
+
+
+## Confusion Matrix
+
+```{r, message=FALSE, warning=FALSE}
+# l1 Logistic Regression confusion matrix
+print(l1_lr_cm)
+
+# l2 Logistic Regression confusion matrix
+print(l2_lr_cm)
+
+# linear svm confusion matrix
+print(linear_svm_cm)
+
+```
+
+## Performance metrics
+
+```{r, message=FALSE, warning=FALSE}
+# l1 Logistic Regression metric
+print(l1_lr_perf)
+
+# l2 Logistic Regression metric
+print(l2_lr_perf)
+
+# svm metric with linear kernel
+print(linear_svm_perf)
+
+```
+
+### ROC curve
+
+```{r, message=FALSE, warning=FALSE}
+# Plot the first ROC curve (Ridge Logistic Regression)
+plot(
+  1 - ridge_roc_curve$specificities, ridge_roc_curve$sensitivities, 
+  col = "blue", 
+  main = "Overlayed AUROC Curves",
+  xlab = "1-Specificity",
+  ylab = "Sensitivity",
+  pch = 16,  # Filled dot shape
+  cex = 0.3  # Reduce dot size
+)
+
+# Overlay the second ROC curve (Lasso Logistic Regression)
+points(
+  1 - lasso_roc_curve$specificities, lasso_roc_curve$sensitivities, 
+  col = "red", 
+  pch = 16,  # Filled dot shape
+  cex = 0.3  # Reduce dot size
+)
+
+points(
+  1 - svm_roc_curve$specificities, svm_roc_curve$sensitivities, 
+  col = "lightgreen", 
+  pch = 16,  # Filled dot shape
+  cex = 0.3  # Reduce dot size
+)
+
+# Add diagonal line for reference
+abline(a = 0, b = 1, lty = 2, col = "black")
+
+# Add a legend
+legend(
+  "bottomright",  # Location of the legend
+  legend = c("Ridge Logistic Regression", "Lasso Logistic Regression", "Linear SVM", "Random"), 
+  col = c("blue", "red", "lightgreen", "black"), 
+  pch = 16,  # Match the filled dot shapes
+  title = "Models"
+)
+
+```
+
+### AUROC
+
+```{r, message=FALSE, warning=FALSE}
+# Define your values, labels, and colors
+values <- c(ridge_auc, lasso_auc, svm_auc)
+labels <- c("Ridge LR", "Lasso LR", "SVM")
+colors <- c("blue", "red", "green")
+
+# Create the bar plot and store the bar midpoints
+bar_midpoints <- barplot(
+  values, 
+  names.arg = labels, 
+  col = colors,  # Bar color
+  main = "AUROC for 3 Models", 
+  xlab = "Models", 
+  ylab = "AUROC Values",
+  ylim = c(0, 1)
+)
+
+# Add values on top of each bar
+text(
+  x = bar_midpoints,                     # X coordinates (bar midpoints)
+  y = values,                            # Y coordinates (height of the bars)
+  labels = round(values, 3),             # Text labels (rounded values)
+  pos = 3                                # Position: above the bars
+)
+
+```
+
+# Conclusion
+
+Repayment delays, bill amount, as groups of features seems to play a crucial role in predicting client default. These features are among the strongest positive predictors of defaulting behaviors. And it is true across all models that are included in this analysis.
